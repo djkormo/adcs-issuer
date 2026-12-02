@@ -99,6 +99,24 @@ controllerManager:
     KUBERNETES_CLUSTER_DOMAIN: cluster.local  # Kubernetes cluster domain.
     ENABLE_WEBHOOKS: "false"                  # Enable or disable webhooks.
     ENABLE_DEBUG: "false"                     # Enable or disable debug mode.
+
+  # Additional environment variables for the controller manager container (standard Kubernetes EnvVar list).
+  extraEnv: []
+    # - name: BASIC_AUTH
+    #   value: "true"
+    # - name: CUSTOM_SECRET
+    #   valueFrom:
+    #     secretKeyRef:
+    #       name: my-secret
+    #       key: my-key
+
+  # Additional envFrom sources for the controller manager container (standard Kubernetes EnvFromSource list).
+  extraEnvFrom: []
+    # - configMapRef:
+    #     name: my-configmap
+    # - secretRef:
+    #     name: my-secret
+
   # @section Arguments
   # Command-line arguments for the controller manager.
   arguments:
