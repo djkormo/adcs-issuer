@@ -9,6 +9,7 @@ import (
 	"k8s.io/klog"
 
 	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -95,7 +96,7 @@ func (r *AdcsRequestReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	case api.Pending:
 		// Check again later
 		log.Info(fmt.Sprintf("Pending request will be re-tried in %v", issuer.StatusCheckInterval))
-		err = r.setStatus(ctx, ar)
+		err = r.saveStatus(ctx, ar)
 		if err != nil {
 			log.Error(err, "Failed request will be re-tried", "retry interval", issuer.RetryInterval)
 			return ctrl.Result{Requeue: true, RequeueAfter: issuer.RetryInterval}, nil
@@ -117,7 +118,6 @@ func (r *AdcsRequestReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		if caCert != nil {
 			combinedCert = append(cert, caCert...)
 		}
-		cr.Status.Certificate = combinedCert
 
 		if log.V(5).Enabled() {
 			s := string(cert)
@@ -126,7 +126,7 @@ func (r *AdcsRequestReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 		// CA cert is inside the cert above
 		// cr.Status.CA = caCert
-		err = r.CertificateRequestController.SetStatus(ctx, &cr, cmmeta.ConditionTrue, cmapi.CertificateRequestReasonIssued, "ADCS request successful")
+		err = r.setCertificateRequestStatus(ctx, &cr, combinedCert, cmmeta.ConditionTrue, cmapi.CertificateRequestReasonIssued, "ADCS request successful")
 		if err != nil {
 			log.Error(err, "Failed request will be re-tried", "retry interval", issuer.RetryInterval)
 			return ctrl.Result{Requeue: true, RequeueAfter: issuer.RetryInterval}, nil
@@ -137,27 +137,78 @@ func (r *AdcsRequestReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		// re-tries such requests (re-created CertificateRequest object) what doesn't make sense in case of rejection.
 		// We keep the Reason 'Pending' to prevent from re-trying while the actual status is in the Status Condition's Message field.
 		// TODO: change it when cert-manager handles this better.
-		err = r.CertificateRequestController.SetStatus(ctx, &cr, cmmeta.ConditionFalse, cmapi.CertificateRequestReasonPending, "ADCS request rejected")
+		err = r.setCertificateRequestStatus(ctx, &cr, nil, cmmeta.ConditionFalse, cmapi.CertificateRequestReasonPending, "ADCS request rejected")
 		if err != nil {
 			log.Error(err, "Failed request will be re-tried", "retry interval", issuer.RetryInterval)
 			return ctrl.Result{Requeue: true, RequeueAfter: issuer.RetryInterval}, nil
 		}
 
 	case api.Errored:
-		err = r.CertificateRequestController.SetStatus(ctx, &cr, cmmeta.ConditionFalse, cmapi.CertificateRequestReasonFailed, "ADCS request errored")
+		err = r.setCertificateRequestStatus(ctx, &cr, nil, cmmeta.ConditionFalse, cmapi.CertificateRequestReasonFailed, "ADCS request errored")
 		if err != nil {
 			log.Error(err, "Failed request will be re-tried", "retry interval", issuer.RetryInterval)
 			return ctrl.Result{Requeue: true, RequeueAfter: issuer.RetryInterval}, nil
 		}
 	}
 
-	err = r.setStatus(ctx, ar)
+	err = r.saveStatus(ctx, ar)
 	if err != nil {
 		log.Error(err, "Failed request will be re-tried", "retry interval", issuer.RetryInterval)
 		return ctrl.Result{Requeue: true, RequeueAfter: issuer.RetryInterval}, nil
 	}
 
 	return ctrl.Result{}, nil
+}
+
+// A status write fails with a conflict ("the object has been modified") when another
+// writer, usually cert-manager, changed the object after this reconcile read it. Nothing
+// is wrong with the request, so the object is read again and the write is repeated at
+// once. retry.DefaultBackoff (four attempts, about 10ms, 50ms and 250ms apart) gives the
+// client's cache time to catch up with the other writer's change.
+//
+// Before, every conflict waited retryInterval (5m by default). A certificate that ADCS had
+// already signed then reached its CertificateRequest minutes late. Worse, when the
+// CertificateRequest write of a new request conflicted, the AdcsRequest status was never
+// saved, and the next reconcile sent the CSR to ADCS again. Repeating the write in the
+// same reconcile keeps the signed certificate.
+//
+// Other errors, and conflicts that remain after the last attempt, are returned to the
+// caller, which waits retryInterval as before.
+
+// saveStatus writes the status of ar. On a conflict it reads ar again, puts the new
+// status back and writes again.
+func (r *AdcsRequestReconciler) saveStatus(ctx context.Context, ar *api.AdcsRequest) error {
+	status := *ar.Status.DeepCopy()
+	first := true
+	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		if !first {
+			if err := r.Get(ctx, client.ObjectKeyFromObject(ar), ar); err != nil {
+				return err
+			}
+			ar.Status = status
+		}
+		first = false
+		return r.setStatus(ctx, ar)
+	})
+}
+
+// setCertificateRequestStatus sets the Ready condition of cr and, if certificate is not
+// nil, its certificate. On a conflict it reads cr again and sets both again, so the
+// conditions that cert-manager wrote in between are kept.
+func (r *AdcsRequestReconciler) setCertificateRequestStatus(ctx context.Context, cr *cmapi.CertificateRequest, certificate []byte, status cmmeta.ConditionStatus, reason, message string) error {
+	first := true
+	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		if !first {
+			if err := r.Get(ctx, client.ObjectKeyFromObject(cr), cr); err != nil {
+				return err
+			}
+		}
+		first = false
+		if certificate != nil {
+			cr.Status.Certificate = certificate
+		}
+		return r.CertificateRequestController.SetStatus(ctx, cr, status, reason, "%s", message)
+	})
 }
 
 func (r *AdcsRequestReconciler) setStatus(ctx context.Context, ar *api.AdcsRequest) error {
